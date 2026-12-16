@@ -380,15 +380,17 @@ protected:
     bool producer_done_ = false;   // the producer completes before the combine: every chunk is ready at its entry
     int late_chunk_ = -1;          // on the last rank only, the producer waits kLateUs before this chunk (-1: never)
 
+    virtual int local_experts() const { return kLocalExperts; }
+
     void SetUp() override {
         if (!ht_pull_push_active() || env_flag_active("NCCL_EP_HT_UNFUSED_SYNC")) {
             GTEST_SKIP() << "signals require NCCL_EP_HT_PULL_PUSH=1 and fused sync";
         }
-        align_ = c_.align > 0 ? c_.align : kMaxRecvSlots / kLocalExperts;
+        align_ = c_.align > 0 ? c_.align : kMaxRecvSlots / local_experts();
         tile_ = c_.tile > 0 ? c_.tile : align_;
-        slots_ = std::max(kMaxRecvSlots, c_.tokens * c_.topk + kLocalExperts * align_);
+        slots_ = std::max(kMaxRecvSlots, c_.tokens * c_.topk + local_experts() * align_);
         ncclEpGroupConfig_t gcfg = group_config(c_.hidden * sizeof(nv_bfloat16) + (c_.scales ? kScaleBytes : 0));
-        gcfg.num_experts = kLocalExperts * g_nranks;
+        gcfg.num_experts = local_experts() * g_nranks;
         gcfg.max_dispatch_tokens_per_rank = c_.tokens;
         gcfg.max_recv_tokens_per_rank = slots_;
         gcfg.dispatch_num_sms = c_.num_sms > 0 ? c_.num_sms : gcfg.dispatch_num_sms;
@@ -445,7 +447,7 @@ protected:
         }
     }
 
-    int64_t expert_of(int i) const {
+    virtual int64_t expert_of(int i) const {
         const int experts = kLocalExperts * g_nranks;
         switch (c_.route) {
             case Route::Skewed:
@@ -624,6 +626,108 @@ protected:
         return exec;
     }
 };
+
+// Each token visits two ranks, alternating destinations in slot order. Half the local
+// experts receive two copies per source token index and the other half remain empty.
+struct FanoutShape {
+    int hidden;
+    int topk;
+};
+
+class SignalFanoutTest : public SignalTest, public ::testing::WithParamInterface<FanoutShape> {
+protected:
+    SignalFanoutTest() {
+        c_.hidden = GetParam().hidden;
+        c_.topk = GetParam().topk;
+    }
+
+    void SetUp() override {
+        if (g_nranks < 2) {
+            GTEST_SKIP() << "fanout needs two distinct destination ranks";
+        }
+        SignalTest::SetUp();
+    }
+
+    // SignalTest tags every FP32 route with its source rank, token and slot. Check
+    // each expert independently of arrival order, then verify the inverse permutation.
+    void expect_routes() {
+        const int zone = 2 * c_.tokens;
+        auto got = to_host(static_cast<const float*>(ref_.topk_weights->data), c_.tokens * c_.topk);
+        for (int expert = 0; expert < c_.topk / 2; ++expert) {
+            std::vector<float> want;
+            for (int side = 0; side < 2; ++side) {
+                const int source = (g_rank + g_nranks - side) % g_nranks;
+                for (int token = 0; token < c_.tokens; ++token) {
+                    const int slot = 2 * expert + side;
+                    want.push_back(0.125f * ((source * c_.tokens + token) * c_.topk + slot + 1));
+                }
+            }
+            auto begin = got.begin() + expert * zone;
+            std::sort(begin, begin + zone);
+            std::sort(want.begin(), want.end());
+            EXPECT_TRUE(std::equal(begin, begin + zone, want.begin())) << "local expert " << expert;
+        }
+    }
+
+    int local_experts() const override { return c_.topk; }
+
+    int64_t expert_of(int i) const override {
+        const int slot = i % c_.topk;
+        return ((g_rank + slot % 2) % g_nranks) * local_experts() + slot / 2;
+    }
+};
+
+TEST_P(SignalFanoutTest, RoundTrip) {
+    // Different tags at each push tile expose stale or misplaced chunks. Every BF16
+    // contribution and the final sum are exact small integers.
+    const size_t elements = static_cast<size_t>(c_.tokens) * c_.hidden;
+    std::vector<nv_bfloat16> input(elements), expected(elements);
+    for (size_t i = 0; i < elements; ++i) {
+        const int tag = 1 + (g_rank % 2) * c_.tokens + i / c_.hidden + (i % c_.hidden) / kPushTileElems;
+        input[i] = __float2bfloat16(static_cast<float>(tag));
+        expected[i] = __float2bfloat16(static_cast<float>(tag * c_.topk));
+    }
+    const size_t row_bytes = c_.hidden * sizeof(nv_bfloat16);
+    const auto* first = reinterpret_cast<const uint8_t*>(expected.data());
+    const std::vector<uint8_t> golden(first, first + c_.tokens * row_bytes);
+    CUDA_ASSERT(cudaMemcpy(in_.tokens->data, input.data(), golden.size(), cudaMemcpyHostToDevice));
+    const unsigned int rows = c_.tokens * c_.topk;
+    const int chunks = tiles(c_.hidden, kPushTileElems);
+    const ncclEpSignal_t sig = make_signal(chunks, kPushTileElems);
+    std::vector<uint8_t> plain;
+    for (bool signaled : {false, true}) {
+        // Reuse the current dispatch's rows: the arrival order can change on the next dispatch.
+        rows_ = forward(handle_, ref_, signaled ? &sig_ : nullptr);
+        EXPECT_EQ(rows_, rows);
+        if (signaled) {
+            expect_flags(sig_, tiles(rows, tile_), "fanout dispatch");
+        }
+        expect_routes();
+        late_chunk_ = chunks - 1;
+        if (signaled) {
+            expect_signaled_matches(sig, false, plain, "fanout forward");
+        } else {
+            plain = combine(nullptr, false);
+        }
+        expect_same_bytes(bytes(x_, SIZE_MAX), golden, row_bytes, "fanout forward");
+
+        queue_backward(handle_, false);
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        expect_same_bytes(bytes(bwd_ref_, rows * row_bytes), bytes(ref_.tokens, rows * row_bytes), row_bytes,
+                          "fanout backward dispatch");
+        std::swap(ref_.tokens, bwd_ref_);
+        combine(nullptr, true);
+        std::swap(ref_.tokens, bwd_ref_);
+        expect_same_bytes(bytes(x_, SIZE_MAX), golden, row_bytes, "fanout backward");
+        // Echo each dispatched route tag as a synthetic dP. The backward combine
+        // must restore the original token and top-k slot, including on the partial tile.
+        expect_same_bytes(bytes(xw_, SIZE_MAX), bytes(in_.topk_weights, SIZE_MAX), c_.topk * sizeof(float),
+                          "fanout probability gradient");
+    }
+}
+
+// The final 3584-wide chunk has only 512 BF16 elements.
+INSTANTIATE_TEST_SUITE_P(Fanout, SignalFanoutTest, ::testing::Values(FanoutShape{5120, 6}, FanoutShape{3584, 16}));
 
 class SignalCaseTest : public SignalTest, public ::testing::WithParamInterface<Case> {
 protected:
