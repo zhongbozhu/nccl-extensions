@@ -666,7 +666,9 @@ ncclResult_t launch_combine_push(
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
     uint64_t* push_call,
     // Enables PDL for an unsignaled push (combine_push_param_t::use_pdl); a signaled push enables it independently.
-    bool use_pdl);
+    bool use_pdl,
+    // Later signaled split only: trigger before its unchanged entry dependency wait.
+    bool release_before_wait);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,
@@ -696,7 +698,8 @@ ncclResult_t launch_combine_reduce_stage(
     // block; null otherwise. See combine_reduce_param_t::push_done.
     uint32_t* push_done,
     // Expert-major overflow drop: the push's call word (combine_reduce_param_t::push_call); null otherwise.
-    const uint64_t* push_call);
+    const uint64_t* push_call,
+    bool release_dependents);
 
 // Inverse of launch_dispatch_permute: gather caller EM combine input into
 // FLAT staging by summing the top_k EM rows per FLAT recv slot. Optional

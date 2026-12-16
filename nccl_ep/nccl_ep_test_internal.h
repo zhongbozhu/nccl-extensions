@@ -70,6 +70,9 @@ int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group);
 // Returns the last HT push combine launch's chunk width (int4, after tile rounding), the device
 // architecture it was resolved for, its load-ring depth and whether it stored chunks directly, or zeros
 // when the group has not launched one.
+// Work-CTA budgets passed to the last HT push-combine launches: head/sole reduce, last push,
+// last reduce. Last two are zero when unsplit. PDL reduction launch adds one wait CTA.
+void ncclEpGroup_test_getLastCombineSms(ncclEpGroup_t group, unsigned int sms[3]);
 void ncclEpGroup_test_getLastCombinePushLaunch(
     ncclEpGroup_t group, int* chunk_int4, unsigned int* device_sm, int* ring, bool* direct_store);
 // Use the HT push combine load ring on any device where it fits, not only where

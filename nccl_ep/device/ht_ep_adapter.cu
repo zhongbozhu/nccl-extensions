@@ -2945,7 +2945,10 @@ ncclResult_t launch_combine_push(
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
     uint64_t* push_call,
-    bool use_pdl) {
+    bool use_pdl,
+    bool release_before_wait) {
+    assert(!release_before_wait || (ready != nullptr && chunk_begin > 0 && !backward &&
+                                    store == ::nccl_ep::CombinePushStore::kDirect));
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -3009,7 +3012,7 @@ ncclResult_t launch_combine_push(
     if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(
         top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, p, stream, combine_recipe,
-        token_dtype, backward, nucs, store, force_ring, launch_record);
+        token_dtype, backward, nucs, store, force_ring, launch_record, release_before_wait);
     if (status != ncclSuccess) return status; // skip the tail sync: the kernel never launched
     if (unfused_sync) {
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));
@@ -3040,14 +3043,15 @@ ncclResult_t launch_combine_reduce_stage(
     int col_begin_int4,
     int col_end_int4,
     uint32_t* push_done,
-    const uint64_t* push_call) {
+    const uint64_t* push_call,
+    bool release_dependents) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(sm_count > 0);
     assert(lsa_team_size > 0);
     assert(0 <= col_begin_int4 && col_begin_int4 < col_end_int4 && col_end_int4 <= row_bytes / 16);
     // A rank with no source tokens has no local reduction work and may have null output storage. A reduce that
     // counts its call still launches.
-    if (num_combined_tokens == 0 && push_done == nullptr) {
+    if (num_combined_tokens == 0 && push_done == nullptr && !release_dependents) {
         return ncclSuccess;
     }
     assert(!backward || top_k > 0);
@@ -3076,7 +3080,7 @@ ncclResult_t launch_combine_reduce_stage(
     p.push_call = push_call;
 
     return ::nccl_ep::ht::jit::launch_combine_reduce_stage(
-        row_bytes, static_cast<int>(grid), p, stream, combine_recipe, token_dtype, backward, flat);
+        row_bytes, static_cast<int>(grid), p, stream, combine_recipe, token_dtype, backward, flat, release_dependents);
 }
 
 } // namespace ht

@@ -627,6 +627,58 @@ ncclResult_t ncclEpCombine(
 );
 ```
 
+### Forward combine launch budgets
+
+`ncclEpCombineConfig_t` V3 adds `reduce_num_sms`, `last_chunk_push_num_sms`, and
+`last_chunk_reduce_num_sms`. Zero inherits the group's resolved defaults. A positive value
+must not exceed the device SM count. Overrides apply only to this forward HT push-combine
+call, not later calls, backward, dispatch, or other shuffle kernels. `reduce_num_sms` controls
+head reduction (the sole reduction when unsplit); a signaled reduction adds one wait CTA.
+Last-chunk overrides require a signaled forward with multiple resolved chunks and an
+already enabled split. Other cases return `ncclInvalidUsage`. Configure
+`NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS` at group creation consistently on all ranks.
+Use consistent per-call settings on all ranks. No arithmetic or rank reduction order changes.
+
+The host query `ncclEpGetCombineConfigSize(unsigned int*)` reports supported configuration
+size. Runtimes predating this feature do not export it. Consumers must check capability
+before sending nonzero V3 fields because older runtimes intentionally ignore unknown tails.
+All-zero settings and V1/V2 callers retain their existing behavior.
+
+### Backward reduction budget and independent PDL work
+
+The same extension includes `backward_reduce_num_sms` and
+`backward_reduce_launch_dependents`. They apply only to unsignaled backward HT
+expert-major push-combine. The budget is zero to inherit the group default, or
+at most the device SM count. The release flag is 0 or 1. V3 forward controls
+retain their previous meaning; neither set changes the other's pass or group
+defaults. Check `ncclEpGetCombineConfigSize` for at least `NCCL_EP_COMBINE_CONFIG_V3_SIZE` before use.
+
+With release enabled, reduction remains an **ordinary primary launch** and
+waits for push completion before reading staging. It issues the programmatic
+launch trigger at entry, allowing independent PDL work behind it to execute.
+There is no extra wait CTA or readiness buffer. A dependent that reads reduced
+outputs must still wait for full predecessor completion. Independent shared
+compute may instead join at exit. The unsignaled push's existing completion
+join with its predecessor is unchanged. A rank with zero local output tokens
+still launches a no-work ordinary reduction when release is requested, keeping
+the same completion boundary. Token assignment may change with grid size;
+per-token reduction order and arithmetic do not.
+
+### Releasing dependent work before the final push waits
+
+Set `last_chunk_launch_dependents_before_wait=1` to trigger a programmatic dependent
+launch before the final push waits for the head push. This requires a bound handle, a
+signaled multi-chunk forward HT expert-major split, one LSA team, inline synchronization,
+BF16 tokens, DIRECT stores and `NCCL_EP_COMB_QUANT_NONE`. The head push is unchanged.
+The original wait still precedes every payload read, staging access and barrier.
+A dependent must join before consuming data. Actual concurrency depends on residency.
+
+Before enqueueing any part of the chain, check
+`ncclEpValidateCombineConfig(handle, inputs, config)` on every rank. This read-only
+query checks scheduling eligibility against the bound handle and signal descriptors.
+The query enqueues no work. The regular combine repeats the checks and validates
+all operands. A zeroed extension preserves the original scheduling.
+
 ### Combine readiness signaling
 
 Set `ncclEpCombineInputs_t.combine_signal` to let the push combine overlap the producer of `inputs.tokens` (for

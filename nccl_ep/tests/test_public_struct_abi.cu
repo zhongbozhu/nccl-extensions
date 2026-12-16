@@ -189,7 +189,13 @@ void ncclEpCombineConfig_backwards_compat_test() {
     static_assert(offsetof(ncclEpCombineConfig_t, pass_direction) == 12);
     static_assert(
         offsetof(ncclEpCombineConfig_t, quant_recipe) == 16);
-    static_assert(sizeof(ncclEpCombineConfig_t) == 20);
+    static_assert(offsetof(ncclEpCombineConfig_t, reduce_num_sms) == 20);
+    static_assert(offsetof(ncclEpCombineConfig_t, last_chunk_push_num_sms) == 24);
+    static_assert(offsetof(ncclEpCombineConfig_t, last_chunk_reduce_num_sms) == 28);
+    static_assert(offsetof(ncclEpCombineConfig_t, backward_reduce_num_sms) == 32);
+    static_assert(offsetof(ncclEpCombineConfig_t, backward_reduce_launch_dependents) == 36);
+    static_assert(offsetof(ncclEpCombineConfig_t, last_chunk_launch_dependents_before_wait) == 40);
+    static_assert(sizeof(ncclEpCombineConfig_t) == 44);
 }
 
 void ncclEpCompleteConfig_backwards_compat_test() {
@@ -1047,4 +1053,19 @@ int main(int argc, char* argv[]) {
     int ret = RUN_ALL_TESTS();
     ep_teardown();
     return ret;
+}
+
+TEST(PublicStructAbiTest, CombineBudgetCapabilityAndDefaults) {
+    unsigned int size = 0;
+    EXPECT_EQ(ncclEpGetCombineConfigSize(&size), ncclSuccess);
+    EXPECT_EQ(size, sizeof(ncclEpCombineConfig_t));
+    EXPECT_EQ(ncclEpGetCombineConfigSize(nullptr), ncclInvalidArgument);
+    const ncclEpCombineConfig_t decoded = NCCL_EP_COMBINE_CONFIG_INIT;
+    EXPECT_EQ(decoded.reduce_num_sms, 0u);
+    EXPECT_EQ(decoded.last_chunk_push_num_sms, 0u);
+    EXPECT_EQ(decoded.last_chunk_reduce_num_sms, 0u);
+    EXPECT_EQ(decoded.backward_reduce_num_sms, 0u);
+    EXPECT_EQ(decoded.backward_reduce_launch_dependents, 0u);
+    EXPECT_EQ(decoded.last_chunk_launch_dependents_before_wait, 0u);
+    EXPECT_EQ(ncclEpValidateCombineConfig(nullptr, nullptr, nullptr), ncclInvalidArgument);
 }

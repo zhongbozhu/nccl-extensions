@@ -130,6 +130,10 @@ extern "C" {
 
 ncclResult_t ncclEpGetVersion(int* version);
 
+// Host-only capability query. Older libraries may not export this symbol.
+// Returns the largest ncclEpCombineConfig_t size understood by this runtime.
+ncclResult_t ncclEpGetCombineConfigSize(unsigned int* size);
+
 // N-dimensional tensor descriptor — a lightweight structure
 // that can be both allocated by the user and by the NCCL EP library.
 //
@@ -1418,6 +1422,17 @@ typedef struct {
     //   and outputs->topk_weights. Other values return ncclInvalidArgument.
     // New fields must be appended here to keep existing field offsets stable for ABI compatibility.
     ncclEpCombQuant_t quant_recipe; // NONE by default; see recipe documentation above
+    // Forward HT push-combine only. Zero inherits group defaults; positive values must not
+    // exceed device SM count. These per-call overrides never mutate the group or affect backward.
+    unsigned int reduce_num_sms; // head reduction, or sole reduction when unsplit
+    unsigned int last_chunk_push_num_sms; // requires an already enabled multi-chunk split
+    unsigned int last_chunk_reduce_num_sms; // last reduction of an already enabled split
+    // Unsignaled backward HT expert-major push-combine only; independent of the forward V3 fields.
+    unsigned int backward_reduce_num_sms; // 0 inherits; positive values must not exceed device SM count
+    unsigned int backward_reduce_launch_dependents; // 0/1: ordinary reduce releases independent PDL work at entry
+    // 0/1, forward signaled BF16 DIRECT split only: release successors before the last push
+    // waits for the head push. All reads, sends and barriers retain the original entry wait.
+    unsigned int last_chunk_launch_dependents_before_wait;
 } ncclEpCombineConfig_t;
 
 #define NCCL_EP_COMBINE_CONFIG_INIT \
@@ -1430,11 +1445,24 @@ typedef struct {
 #define NCCL_EP_COMBINE_CONFIG_V2_LAST_FIELD quant_recipe
 #define NCCL_EP_COMBINE_CONFIG_V2_SIZE 20u
 
-#define NCCL_EP_COMBINE_CONFIG_CURRENT_VERSION 2
+#define NCCL_EP_COMBINE_CONFIG_V3_LAST_FIELD last_chunk_launch_dependents_before_wait
+#define NCCL_EP_COMBINE_CONFIG_V3_SIZE 44u
+#define NCCL_EP_COMBINE_CONFIG_CURRENT_VERSION 3
 
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI(ncclEpCombineConfig_t, NCCL_EP_COMBINE_CONFIG);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpCombineConfig_t, NCCL_EP_COMBINE_CONFIG, 1);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpCombineConfig_t, NCCL_EP_COMBINE_CONFIG, 2);
+NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpCombineConfig_t, NCCL_EP_COMBINE_CONFIG, 3);
+
+// Read-only preflight of per-call combine scheduling controls. No kernels, collectives,
+// device reads or group mutation. The handle and input/signal descriptors must be valid; their
+// payloads need not be ready. A zero request only validates the descriptor prefixes. This is not
+// a complete validation of every combine operand. Options must match on all ranks. A pre-wait release
+// requires signaled forward HT expert-major BF16 DIRECT push with an already enabled split.
+ncclResult_t ncclEpValidateCombineConfig(
+    ncclEpHandle_t handle,
+    const ncclEpCombineInputs_t* inputs,
+    const ncclEpCombineConfig_t* config);
 
 // Perform EP combine
 //   * Gathers outputs from experts and returns them to their source in original token order.
