@@ -696,7 +696,8 @@ ncclResult_t launch_combine_reduce_stage(
     // block; null otherwise. See combine_reduce_param_t::push_done.
     uint32_t* push_done,
     // Expert-major overflow drop: the push's call word (combine_reduce_param_t::push_call); null otherwise.
-    const uint64_t* push_call);
+    const uint64_t* push_call,
+    bool release_dependents);
 
 // Inverse of launch_dispatch_permute: gather caller EM combine input into
 // FLAT staging by summing the top_k EM rows per FLAT recv slot. Optional

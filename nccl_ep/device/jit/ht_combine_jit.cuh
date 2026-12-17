@@ -760,7 +760,8 @@ inline ncclResult_t launch_combine_reduce_stage(
     ncclEpCombQuant_t recipe,
     ncclDataType_t token_dtype,
     bool backward,
-    bool flat) {
+    bool flat,
+    bool release_dependents) {
     static const int variant_identity = 0;
     assert((row_bytes % 16) == 0);
     const int hidden_int4 = row_bytes / 16;
@@ -773,6 +774,9 @@ inline ncclResult_t launch_combine_reduce_stage(
         return ncclInvalidArgument;
     }
     const bool pdl = param.push_done != nullptr;
+    // Release-only is an ordinary primary: staging must be ready before any reduction reads.
+    // It lets independent shared work start early without making this grid depend on the push.
+    assert(!release_dependents || (backward && !flat && !pdl));
     // A column range is one of a split's two reduces, each with its own push's words (see below).
     const bool column_range = param.col_begin_int4 != 0 || param.col_end_int4 != hidden_int4;
     assert(!column_range || (pdl && !flat));
@@ -785,7 +789,8 @@ inline ncclResult_t launch_combine_reduce_stage(
         name << "combine_reduce_h" << hidden_int4 << ::nccl_ep::jit::token_dtype_name_tag(token_dtype)
              << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
              << (backward ? "_bwd" : "") << (param.retained_slots ? "_drop" : "")
-             << (column_range ? "_cols" : "") << (pdl ? "_pdl" : "");
+             << (column_range ? "_cols" : "") << (pdl ? "_pdl" : "")
+             << (release_dependents ? "_release" : "");
         if (flat) {
             name << "_flat_k" << param.num_topk << "_e" << param.experts_per_rank
                  << "_n" << param.lsa_team_size;
@@ -811,7 +816,7 @@ inline ncclResult_t launch_combine_reduce_stage(
                       "    return;\n"
                       "  }\n"
                       "  ::ht_ep::combine_reduce_wait_push(p, target);\n"
-                    : "")
+                    : (release_dependents ? "  ::nccl_ep::launch_dependents();\n" : ""))
             << (em_drop ? "  const int32_t row_flag = ::ht_ep::combine_reduce_row_flag(p);\n" : "")
             << "  ::ht_ep::combine_reduce<" << hidden_int4 << ", " << token_dtype_literal << ", "
             << recipe_literal << ", " << backward_literal << ", "
@@ -843,6 +848,7 @@ inline ncclResult_t launch_combine_reduce_stage(
     variant.runtime_key = (static_cast<std::uint64_t>(backward) << 63) |
         (static_cast<std::uint64_t>(param.retained_slots != nullptr) << 62) |
         (static_cast<std::uint64_t>(pdl) << 60) | (static_cast<std::uint64_t>(column_range) << 59) |
+        (static_cast<std::uint64_t>(release_dependents) << 55) |
         (static_cast<std::uint64_t>(recipe) << 56) |
         (static_cast<std::uint64_t>(token_dtype) << 48) | static_cast<std::uint64_t>(hidden_int4);
     // Keep EM dimensions runtime-configurable; specialize only flat rank decoding.
@@ -856,7 +862,7 @@ inline ncclResult_t launch_combine_reduce_stage(
     variant.num_blocks = num_blocks + (pdl ? 1 : 0);  // the wait block
     variant.block_dim = block_dim;
     variant.dynamic_smem_bytes = 0;
-    variant.programmatic = pdl;
+    variant.programmatic = pdl;  // release-only deliberately waits for push completion at launch
 
     std::string error;
     const ::nccl_ep::jit::JitKernelStatus status =
