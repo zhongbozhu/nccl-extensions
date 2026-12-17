@@ -629,20 +629,15 @@ ncclResult_t ncclEpCombine(
 
 ### Forward combine launch budgets
 
-`ncclEpCombineConfig_t` V3 adds `reduce_num_sms`, `last_chunk_push_num_sms`, and
-`last_chunk_reduce_num_sms`. Zero inherits the group's resolved defaults. A positive value
-must not exceed the device SM count. Overrides apply only to this forward HT push-combine
-call, not later calls, backward, dispatch, or other shuffle kernels. `reduce_num_sms` controls
-head reduction (the sole reduction when unsplit); a signaled reduction adds one wait CTA.
-Last-chunk overrides require a signaled forward with multiple resolved chunks and an
-already enabled split. Other cases return `ncclInvalidUsage`. Configure
-`NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS` at group creation consistently on all ranks.
-Use consistent per-call settings on all ranks. No arithmetic or rank reduction order changes.
+In `ncclEpCombineConfig_t` V3, `reduce_num_sms` sets the number of reduction work CTAs
+for one forward HT push-combine. Zero inherits the group default. A positive value must
+fit the device SM count. Signaled reduction uses one additional CTA for the dependency
+wait. This override does not affect other calls or change the reduction order.
 
-The host query `ncclEpGetCombineConfigSize(unsigned int*)` reports supported configuration
-size. Runtimes predating this feature do not export it. Consumers must check capability
-before sending nonzero V3 fields because older runtimes intentionally ignore unknown tails.
-All-zero settings and V1/V2 callers retain their existing behavior.
+Check `ncclEpGetCombineConfigSize` for at least `NCCL_EP_COMBINE_CONFIG_V3_SIZE` before
+using V3 fields. Older runtimes may ignore unrecognized fields. Initialize the whole
+structure with `NCCL_EP_COMBINE_CONFIG_INIT`. V1 and V2 callers retain the original
+scheduling. Truncated V3 fields are rejected to avoid decoding partial pointers.
 
 ### Backward reduction budget and independent PDL work
 
@@ -664,20 +659,27 @@ still launches a no-work ordinary reduction when release is requested, keeping
 the same completion boundary. Token assignment may change with grid size;
 per-token reduction order and arithmetic do not.
 
-### Releasing dependent work before the final push waits
+### Enqueue independent work between push and reduction
 
-Set `last_chunk_launch_dependents_before_wait=1` to trigger a programmatic dependent
-launch before the final push waits for the head push. This requires a bound handle, a
-signaled multi-chunk forward HT expert-major split, one LSA team, inline synchronization,
-BF16 tokens, DIRECT stores and `NCCL_EP_COMB_QUANT_NONE`. The head push is unchanged.
-The original wait still precedes every payload read, staging access and barrier.
-A dependent must join before consuming data. Actual concurrency depends on residency.
+Set `enqueue_before_reduce` to a host function with the signature
+`ncclResult_t (*)(void* context, cudaStream_t stream)`. The context is optional.
+For a supported forward combine, NCCL EP calls the function once on the calling thread
+after enqueueing push and before enqueueing reduction. It passes `before_reduce_context`
+and the original stream. Neither pointer is retained. During CUDA graph capture, the
+function enqueues nodes at capture time and does not run again on replay.
 
-Before enqueueing any part of the chain, check
-`ncclEpValidateCombineConfig(handle, inputs, config)` on every rank. This read-only
-query checks scheduling eligibility against the bound handle and signal descriptors.
-The query enqueues no work. The regular combine repeats the checks and validates
-all operands. A zeroed extension preserves the original scheduling.
+Use a bound expert-major HT handle, signaled BF16 input, DIRECT stores, inline sync,
+one LSA team and `NCCL_EP_COMB_QUANT_NONE`. Leave `NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`
+unset. All ranks must agree on the scheduling policy. Before launching the chain, call
+`ncclEpValidateCombineConfig(handle, inputs, config)` on every rank. This read-only check
+neither invokes the callback nor enqueues any work. Combine validates the request again.
+
+Enqueue only work with independently ready inputs on the supplied stream. Do not
+synchronize, reenter NCCL EP or throw across the callback boundary. The last enqueued
+kernel must transitively join push and may release reduction at entry. Reduction retains
+its push completion check before consuming staging and joins the preceding grid before
+completion. A callback error propagates to the caller. Treat the group as failed because
+a push may have been enqueued without a matching reduction.
 
 ### Combine readiness signaling
 

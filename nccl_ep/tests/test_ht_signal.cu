@@ -848,9 +848,6 @@ TEST_P(SignalFanoutMxTest, ForwardAndBackward) {
                     cfg.backward_reduce_launch_dependents = 1;
                 } else if (tune) {
                     cfg.reduce_num_sms = 4;
-                    cfg.last_chunk_push_num_sms = 3;
-                    cfg.last_chunk_reduce_num_sms = 2;
-                    cfg.last_chunk_launch_dependents_before_wait = 1;
                 }
                 // Even after MXFP8 dispatch the result and input gradients travel in BF16.
                 combine(backward ? nullptr : &sig, backward, cfg);
@@ -1712,7 +1709,7 @@ TEST_F(SignalPerCallBudgetTest, ForwardOverridesDoNotLeak) {
     expect_sms(8, 4, 6);
     ncclEpCombineConfig_t legacy = NCCL_EP_COMBINE_CONFIG_INIT;
     legacy.size = NCCL_EP_COMBINE_CONFIG_V2_SIZE;
-    legacy.reduce_num_sms = legacy.last_chunk_push_num_sms = legacy.last_chunk_reduce_num_sms = 123;
+    legacy.reduce_num_sms = 123;
     expect_same_bytes(combine(&sig, false, legacy), reference, c_.hidden * sizeof(nv_bfloat16),
                       "legacy config ignores unknown tail");
     expect_sms(8, 4, 6);
@@ -1720,12 +1717,10 @@ TEST_F(SignalPerCallBudgetTest, ForwardOverridesDoNotLeak) {
     expect_sms(8, 0, 0);
     ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
     cfg.reduce_num_sms = 2;
-    cfg.last_chunk_push_num_sms = 1;
-    cfg.last_chunk_reduce_num_sms = 3;
     for (int replay = 0; replay < 2; ++replay) {
         expect_same_bytes(combine(&sig, false, cfg), reference, c_.hidden * sizeof(nv_bfloat16),
                           "forward per-call budgets");
-        expect_sms(2, 1, 3);
+        expect_sms(2, 4, 6);
         expect_same_bytes(combine(nullptr, true), backward_reference, c_.hidden * sizeof(nv_bfloat16),
                           "backward after forward override");
         expect_sms(8, 0, 0);
@@ -1779,11 +1774,22 @@ TEST_F(SignalPerCallBudgetTest, InvalidBackwardControlsFail) {
     expect_sms(8, 0, 0);
 }
 
-// The early-release switch changes only when the last push releases independent work. In particular, neither the
-// producer's chunk writes nor the combine's output may be observed before their existing dependency joins.
-class SignalEarlyLastPushReleaseTest : public SignalTest {
+// Check ordering using a late producer and an independent, delayed enqueue on the same stream.
+struct BeforeReduceWork {
+    int calls = 0;
+    int32_t* done = nullptr;
+    static ncclResult_t enqueue(void* ptr, cudaStream_t stream) {
+        if (stream != g_stream || !ptr) return ncclInvalidArgument;
+        auto& work = *static_cast<BeforeReduceWork*>(ptr);
+        ++work.calls;
+        triggerThenFinishKernel<<<1, 1, 0, stream>>>(work.done, kLateUs);
+        return cudaGetLastError() == cudaSuccess ? ncclSuccess : ncclUnhandledCudaError;
+    }
+};
+
+class SignalBeforeReduceTest : public SignalTest {
 protected:
-    bool split_ = true;
+    bool split_ = false;
     const char* store_ = "DIRECT";
     std::vector<uint8_t> reference_;
     uint8_t* copied_ = nullptr;
@@ -1791,7 +1797,7 @@ protected:
     void SetUp() override {
         ScopedEnvVar head("NCCL_EP_SHUFFLE_SMS", "8");
         ScopedEnvVar push(kPushLastChunkSmsEnv, split_ ? "4" : nullptr);
-        ScopedEnvVar tail("NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS", "6");
+        ScopedEnvVar tail("NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS", split_ ? "6" : nullptr);
         ScopedEnvVar store("NCCL_EP_HT_COMBINE_PUSH_STORE", store_);
         c_.tokens = 257;
         c_.topk = 2;
@@ -1818,16 +1824,20 @@ protected:
         copied_ = mem_.alloc<uint8_t>(std::max<size_t>(1, reference_.size()), 0xAB);
     }
 
+    BeforeReduceWork work_;
     void expect_replay(const ncclEpSignal_t& sig, ncclEpCombineConfig_t cfg, const std::string& what) {
+        const int old_calls = work_.calls;
+        const bool inserted = cfg.size == sizeof(cfg) && cfg.enqueue_before_reduce != nullptr;
+        if (inserted) CUDA_ASSERT(cudaMemsetAsync(work_.done, 0, sizeof(int32_t), g_stream));
         uint32_t before[4] = {}, after[4] = {};
         NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, before));
         NCCL_ASSERT(queue_combine(&sig, false, cfg, false));
         // This consumer reads the outputs inside its own PDL kernel, not after a host stream sync. Its wait
-        // must join both reductions and the delayed FC2 stand-in, even when the last push releases early.
+        // must join the delayed independent work as well as the original producer.
         CUDA_ASSERT(launch_programmatic(
             copyAfterBackwardReduceKernel, dim3(256), static_cast<const uint8_t*>(x_->data), tensor_bytes(x_),
             static_cast<const uint8_t*>(xw_->data), tensor_bytes(xw_), copied_,
-            static_cast<const int32_t*>(finished_), finished_ + 1));
+            static_cast<const int32_t*>(inserted ? work_.done : finished_), finished_ + 1));
         CUDA_ASSERT(cudaStreamSynchronize(g_stream));
         EXPECT_EQ(to_host(finished_ + 1, 1)[0], 1) << what;
         expect_same_bytes(to_host(copied_, reference_.size()), reference_, c_.hidden * sizeof(nv_bfloat16),
@@ -1836,9 +1846,10 @@ protected:
                           std::vector<uint8_t>(reference_.begin(), reference_.begin() + tensor_bytes(x_)),
                           c_.hidden * sizeof(nv_bfloat16), what + " complete output");
         NCCL_ASSERT(ncclEpGroup_test_getCombinePushDone(group_, after));
-        EXPECT_NE(after[2], before[2]) << what << ": the split last push must still advance its call word";
-        EXPECT_EQ(after[0], after[1]) << what << ": head push/reduce completion";
-        EXPECT_EQ(after[2], after[3]) << what << ": last push/reduce completion";
+        EXPECT_EQ(work_.calls, old_calls + int(inserted));
+        EXPECT_EQ(after[2], before[2]) << what;
+        EXPECT_EQ(after[0], after[1]) << what;
+        EXPECT_EQ(after[3], before[3]) << what;
     }
 
     void expect_query_has_no_launch(const ncclEpSignal_t* sig, ncclEpCombineConfig_t cfg) {
@@ -1880,43 +1891,48 @@ protected:
         EXPECT_EQ(nodes, 0u) << what << ": neither rejection may enqueue work";
     }
 
-    void expect_default_early_default() {
+    void expect_default_insert_default() {
         ASSERT_NO_FATAL_FAILURE(prepare_reference());
         const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
         ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
         expect_query_has_no_launch(nullptr, cfg);
-        cfg.last_chunk_launch_dependents_before_wait = 1;
+        work_.done = mem_.alloc<int32_t>(1, 0);
+        cfg.before_reduce_context = &work_;
+        cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
         expect_query_has_no_launch(&sig, cfg);
         late_chunk_ = nccl_ep::ceil_div(c_.hidden, kPushTileElems) - 1;
         for (int replay = 0; replay < 2; ++replay) {
             for (unsigned int early : {0u, 1u, 0u}) {
-                cfg.last_chunk_launch_dependents_before_wait = early;
+                cfg.before_reduce_context = early ? &work_ : nullptr;
+                cfg.enqueue_before_reduce = early ? BeforeReduceWork::enqueue : nullptr;
                 ASSERT_NO_FATAL_FAILURE(expect_replay(sig, cfg, "replay " + std::to_string(replay) +
                                                                  " early=" + std::to_string(early)));
             }
         }
         // A V2 caller has no launch controls. Poisoning bytes beyond its declared size must not enable it.
         cfg.size = NCCL_EP_COMBINE_CONFIG_V2_SIZE;
-        cfg.last_chunk_launch_dependents_before_wait = 123;
+        cfg.before_reduce_context = &work_;
+        cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
         expect_query_has_no_launch(&sig, cfg);
         ASSERT_NO_FATAL_FAILURE(expect_replay(sig, cfg, "V2 ignores poisoned appended field"));
     }
 };
 
-TEST_F(SignalEarlyLastPushReleaseTest, DefaultEarlyDefaultJoinsDelayedProducer) {
-    expect_default_early_default();
+TEST_F(SignalBeforeReduceTest, JoinsDelayedProducerAndEnqueuedWork) {
+    expect_default_insert_default();
 }
 
-TEST_F(SignalEarlyLastPushReleaseTest, UnsupportedControlsFailBeforeLaunch) {
+TEST_F(SignalBeforeReduceTest, UnsupportedControlsFailBeforeLaunch) {
     ASSERT_NO_FATAL_FAILURE(prepare_reference());
     const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
-    const auto single = make_signal(1, c_.hidden);
     ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
-    cfg.last_chunk_launch_dependents_before_wait = 2;
-    expect_rejected_without_launch(&sig, cfg, ncclInvalidArgument, "invalid boolean");
-    cfg.last_chunk_launch_dependents_before_wait = 1;
+    cfg.before_reduce_context = &work_;
+    expect_rejected_without_launch(&sig, cfg, ncclInvalidArgument, "missing enqueue function");
+    cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
+    cfg.size = sizeof(cfg) - 1;
+    expect_rejected_without_launch(&sig, cfg, ncclInvalidArgument, "truncated callback");
+    cfg.size = sizeof(cfg);
     expect_rejected_without_launch(nullptr, cfg, ncclInvalidUsage, "unsignaled forward");
-    expect_rejected_without_launch(&single, cfg, ncclInvalidUsage, "one actual chunk");
     cfg.pass_direction = NCCL_EP_BWD_PASS;
     expect_rejected_without_launch(&sig, cfg, ncclInvalidUsage, "backward");
     cfg.pass_direction = NCCL_EP_FWD_PASS;
@@ -1926,54 +1942,66 @@ TEST_F(SignalEarlyLastPushReleaseTest, UnsupportedControlsFailBeforeLaunch) {
     cfg.send_only = 1;
     expect_rejected_without_launch(&sig, cfg, ncclInvalidUsage, "send-only");
     cfg.send_only = 0;
-    cfg.last_chunk_launch_dependents_before_wait = 0;
+    cfg.before_reduce_context = nullptr;
+    cfg.enqueue_before_reduce = nullptr;
     ASSERT_NO_FATAL_FAILURE(expect_replay(sig, cfg, "default after rejected requests"));
 }
 
-class SignalEarlyLastPushReleaseEmptyTest : public SignalEarlyLastPushReleaseTest {
+class SignalBeforeReduceEmptyTest : public SignalBeforeReduceTest {
 protected:
     void SetUp() override {
         c_.empty_sender = true;
-        SignalEarlyLastPushReleaseTest::SetUp();
+        SignalBeforeReduceTest::SetUp();
     }
 };
 
-TEST_F(SignalEarlyLastPushReleaseEmptyTest, EmptyRankRetainsDownstreamJoin) {
-    expect_default_early_default();
+TEST_F(SignalBeforeReduceEmptyTest, EmptyRankRetainsDownstreamJoin) {
+    expect_default_insert_default();
 }
 
-class SignalEarlyLastPushReleaseUnsplitTest : public SignalEarlyLastPushReleaseTest {
+class SignalBeforeReduceSplitTest : public SignalBeforeReduceTest {
 protected:
     void SetUp() override {
-        split_ = false;
-        SignalEarlyLastPushReleaseTest::SetUp();
+        split_ = true;
+        SignalBeforeReduceTest::SetUp();
     }
 };
 
-TEST_F(SignalEarlyLastPushReleaseUnsplitTest, CannotEnableGroupSplit) {
+TEST_F(SignalBeforeReduceSplitTest, RejectsSplit) {
     ASSERT_NO_FATAL_FAILURE(prepare_reference());
     const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
     ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
-    cfg.last_chunk_launch_dependents_before_wait = 1;
-    expect_rejected_without_launch(&sig, cfg, ncclInvalidUsage, "group split disabled");
+    cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
+    expect_rejected_without_launch(&sig, cfg, ncclInvalidUsage, "group split enabled");
     expect_same_bytes(combine(&sig, false), reference_, c_.hidden * sizeof(nv_bfloat16),
-                      "default after rejected unsplit request");
+                      "default after rejected split request");
 }
 
-class SignalEarlyLastPushReleaseTmaTest : public SignalEarlyLastPushReleaseTest {
+class SignalBeforeReduceTmaTest : public SignalBeforeReduceTest {
 protected:
     void SetUp() override {
         store_ = "TMA";
-        SignalEarlyLastPushReleaseTest::SetUp();
+        SignalBeforeReduceTest::SetUp();
     }
 };
 
-TEST_F(SignalEarlyLastPushReleaseTmaTest, CannotChangeStoreMethod) {
+TEST_F(SignalBeforeReduceTmaTest, CannotChangeStoreMethod) {
     ASSERT_NO_FATAL_FAILURE(prepare_reference());
     const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
     ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
-    cfg.last_chunk_launch_dependents_before_wait = 1;
+    cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
     expect_rejected_without_launch(&sig, cfg, ncclInvalidUsage, "TMA store");
     expect_same_bytes(combine(&sig, false), reference_, c_.hidden * sizeof(nv_bfloat16),
                       "default after rejected TMA request");
+}
+
+TEST_F(SignalBeforeReduceTest, EnqueueFailureInvalidatesPushCounter) {
+    ASSERT_NO_FATAL_FAILURE(prepare_reference());
+    const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
+    ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+    cfg.enqueue_before_reduce = [](void*, cudaStream_t) { return ncclInvalidUsage; };
+    EXPECT_EQ(queue_combine(&sig, false, cfg, false), ncclInvalidUsage);
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
+    expect_rejected_without_launch(&sig, cfg, ncclInternalError, "unmatched push counter");
 }

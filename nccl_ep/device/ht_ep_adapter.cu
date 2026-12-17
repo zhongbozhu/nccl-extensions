@@ -2945,10 +2945,7 @@ ncclResult_t launch_combine_push(
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
     uint64_t* push_call,
-    bool use_pdl,
-    bool release_before_wait) {
-    assert(!release_before_wait || (ready != nullptr && chunk_begin > 0 && !backward &&
-                                    store == ::nccl_ep::CombinePushStore::kDirect));
+    bool use_pdl) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -3012,7 +3009,7 @@ ncclResult_t launch_combine_push(
     if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(
         top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, p, stream, combine_recipe,
-        token_dtype, backward, nucs, store, force_ring, launch_record, release_before_wait);
+        token_dtype, backward, nucs, store, force_ring, launch_record);
     if (status != ncclSuccess) return status; // skip the tail sync: the kernel never launched
     if (unfused_sync) {
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));

@@ -9028,17 +9028,13 @@ static ncclResult_t validateCombineSchedule(
     const ncclEpCombineInputs_t* inputs,
     const ncclEpCombineConfig_t& config) {
     ncclEpGroup_t group = handle->group;
-    const bool early = config.last_chunk_launch_dependents_before_wait != 0;
-    const bool tail = early || config.last_chunk_push_num_sms || config.last_chunk_reduce_num_sms;
-    const bool forward = tail || config.reduce_num_sms;
+    const bool insert = config.enqueue_before_reduce != nullptr;
+    if (!insert && config.before_reduce_context != nullptr) return ncclInvalidArgument;
+    const bool forward = insert || config.reduce_num_sms;
     const bool backward = config.backward_reduce_num_sms || config.backward_reduce_launch_dependents;
     if (!forward && !backward) return ncclSuccess;
-    if (config.last_chunk_launch_dependents_before_wait > 1 ||
-        config.backward_reduce_launch_dependents > 1) return ncclInvalidArgument;
-    for (unsigned int budget : {config.reduce_num_sms, config.last_chunk_push_num_sms,
-                                config.last_chunk_reduce_num_sms, config.backward_reduce_num_sms}) {
-        if (budget > group->device_sm_count) return ncclInvalidArgument;
-    }
+    if (config.backward_reduce_launch_dependents > 1 || config.reduce_num_sms > group->device_sm_count ||
+        config.backward_reduce_num_sms > group->device_sm_count) return ncclInvalidArgument;
     if ((forward && config.pass_direction != NCCL_EP_FWD_PASS) ||
         (backward && config.pass_direction != NCCL_EP_BWD_PASS) ||
         group->config.algorithm != NCCL_EP_ALGO_HIGH_THROUGHPUT || !ht_comb_push_enabled(group, handle) ||
@@ -9048,23 +9044,29 @@ static ncclResult_t validateCombineSchedule(
         fprintf(stderr, "ncclEpCombine: scheduling requires a bound HT push-combine with matching direction\n");
         return ncclInvalidUsage;
     }
-    if (!tail) return ncclSuccess;
-    if (handle->layout != NCCL_EP_LAYOUT_EXPERT_MAJOR || group->ht_push_last_chunk_sms == 0 ||
-        inputs->combine_signal == nullptr || config.quant_recipe != NCCL_EP_COMB_QUANT_NONE ||
-        nccl_ep_env_flag_on(group->env.ht_unfused_sync)) {
-        fprintf(stderr, "ncclEpCombine: last-chunk scheduling requires a signaled forward split\n");
-        return ncclInvalidUsage;
-    }
+    if (!insert) return ncclSuccess;
     const ncclEpTensor_t* x = tensor_ptr(inputs->tokens);
-    if (early && (x == nullptr || x->datatype != ncclBfloat16 ||
-                  group->combine_push_store != nccl_ep::CombinePushStore::kDirect)) {
-        fprintf(stderr, "ncclEpCombine: early last-push release requires BF16 tokens and DIRECT stores\n");
+    if (handle->layout != NCCL_EP_LAYOUT_EXPERT_MAJOR || group->ht_push_last_chunk_sms != 0 ||
+        inputs->combine_signal == nullptr || config.quant_recipe != NCCL_EP_COMB_QUANT_NONE ||
+        nccl_ep_env_flag_on(group->env.ht_unfused_sync) || x == nullptr || x->datatype != ncclBfloat16 ||
+        group->combine_push_store != nccl_ep::CombinePushStore::kDirect) {
+        fprintf(stderr, "ncclEpCombine: before-reduce work requires an unsplit signaled BF16 DIRECT push\n");
         return ncclInvalidUsage;
     }
     CombineSignalArgs signal;
     NCCLCHECK(resolveCombineSignal(handle, inputs, config.quant_recipe, config.send_only, signal));
-    if (signal.ready == nullptr || signal.num_chunks <= 1) return ncclInvalidUsage;
+    if (signal.ready == nullptr) return ncclInvalidUsage;
     if (group->ht_buffers.combine_push_done_stale) return ncclInternalError;
+    return ncclSuccess;
+}
+
+static ncclResult_t validateCombinePrefix(const ncclEpCombineConfig_t* config) {
+    if (config == nullptr) return ncclSuccess;
+    EP_VALIDATE_STRUCT(config, NCCL_EP_COMBINE_CONFIG);
+    // Never decode part of an enqueue callback or its context.
+    if (config->size > NCCL_EP_COMBINE_CONFIG_V2_SIZE && config->size < NCCL_EP_COMBINE_CONFIG_V3_SIZE) {
+        return ncclInvalidArgument;
+    }
     return ncclSuccess;
 }
 
@@ -9074,7 +9076,7 @@ ncclResult_t ncclEpValidateCombineConfig(
     const ncclEpCombineConfig_t* config) {
     if (handle == nullptr || handle->group == nullptr) return ncclInvalidArgument;
     EP_VALIDATE_STRUCT(inputs, NCCL_EP_COMBINE_INPUTS);
-    if (config != nullptr) EP_VALIDATE_STRUCT(config, NCCL_EP_COMBINE_CONFIG);
+    NCCLCHECK(validateCombinePrefix(config));
     const ncclEpCombineInputs_t parsed_inputs = epDecodeStruct(inputs, NCCL_EP_COMBINE_INPUTS_INIT);
     const ncclEpCombineConfig_t parsed_config = config != nullptr
         ? epDecodeStruct(config, NCCL_EP_COMBINE_CONFIG_INIT) : NCCL_EP_COMBINE_CONFIG_INIT;
@@ -9089,9 +9091,7 @@ ncclResult_t ncclEpCombine(
     cudaStream_t stream) {
     EP_VALIDATE_STRUCT(inputs, NCCL_EP_COMBINE_INPUTS);
     EP_VALIDATE_STRUCT(outputs, NCCL_EP_COMBINE_OUTPUTS);
-    if (config != nullptr) {
-        EP_VALIDATE_STRUCT(config, NCCL_EP_COMBINE_CONFIG);
-    }
+    NCCLCHECK(validateCombinePrefix(config));
 
     ncclEpCombineInputs_t parsed_inputs =
         epDecodeStruct(inputs, NCCL_EP_COMBINE_INPUTS_INIT);
@@ -9128,10 +9128,6 @@ ncclResult_t ncclEpCombine(
     const unsigned int requested_reduce_sms = pass_direction == NCCL_EP_BWD_PASS
         ? parsed_config.backward_reduce_num_sms : parsed_config.reduce_num_sms;
     const unsigned int call_reduce_sms = requested_reduce_sms ? requested_reduce_sms : group->shuffle_sms;
-    const unsigned int call_last_push_sms = parsed_config.last_chunk_push_num_sms
-        ? parsed_config.last_chunk_push_num_sms : group->ht_push_last_chunk_sms;
-    const unsigned int call_last_reduce_sms = parsed_config.last_chunk_reduce_num_sms
-        ? parsed_config.last_chunk_reduce_num_sms : group->ht_reduce_last_chunk_sms;
     if (group->num_attn_ranks > 0 && quantization_recipe != NCCL_EP_COMB_QUANT_NONE) {
         fprintf(stderr, "ncclEpCombine: AFD supports only NCCL_EP_COMB_QUANT_NONE\n");
         return ncclInvalidUsage;
@@ -9764,8 +9760,7 @@ ncclResult_t ncclEpCombine(
                     done,
                     // The push of a row's first chunk counts the call and stamps its rows.
                     em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr,
-                    signal_args.ready == nullptr && ht_backward_pdl(group, handle, pass_direction),
-                    parsed_config.last_chunk_launch_dependents_before_wait != 0 && chunk_begin > 0);
+                    signal_args.ready == nullptr && ht_backward_pdl(group, handle, pass_direction));
             };
             const auto reduce = [&](int col_begin_int4, int col_end_int4, unsigned int shuffle_sms, bool gather_weights,
                                     uint32_t* done) {
@@ -9806,13 +9801,13 @@ ncclResult_t ncclEpCombine(
             int last_col_int4 = 0;
             // The last chunk's reduce grid; see NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS.
             const unsigned int last_reduce_sms =
-                split && call_last_reduce_sms != 0 ? call_last_reduce_sms : call_reduce_sms;
+                split && group->ht_reduce_last_chunk_sms != 0 ? group->ht_reduce_last_chunk_sms : call_reduce_sms;
             group->last_combine_sms[0] = call_reduce_sms;
-            group->last_combine_sms[1] = split ? call_last_push_sms : 0;
+            group->last_combine_sms[1] = split ? group->ht_push_last_chunk_sms : 0;
             group->last_combine_sms[2] = split ? last_reduce_sms : 0;
             if (split) {
                 const int last = signal_args.num_chunks - 1;
-                const int last_push_sms = static_cast<int>(call_last_push_sms);
+                const int last_push_sms = static_cast<int>(group->ht_push_last_chunk_sms);
                 uint32_t* const head_done = push_done + nccl_ep::kCombineHeadDoneWord;
                 last_col_int4 = signal_args.chunk_int4 * last;
                 NCCLCHECK(push(0, last, comb_sms, head_done));
@@ -9828,6 +9823,16 @@ ncclResult_t ncclEpCombine(
                 NCCLCHECK(head_status);
             } else {
                 NCCLCHECK(push(0, signal_args.num_chunks, comb_sms, push_done));
+                // Host-side enqueue only. The reduce still waits for push_done before reading data.
+                if (parsed_config.enqueue_before_reduce != nullptr) {
+                    const ncclResult_t status =
+                        parsed_config.enqueue_before_reduce(parsed_config.before_reduce_context, stream);
+                    if (status != ncclSuccess) {
+                        // Push incremented the call counter without a matching reduction.
+                        group->ht_buffers.combine_push_done_stale = true;
+                        return status;
+                    }
+                }
             }
             const ncclResult_t reduce_status = reduce(last_col_int4, row_int4, last_reduce_sms, !split, push_done);
             if (push_done != nullptr && reduce_status != ncclSuccess) {

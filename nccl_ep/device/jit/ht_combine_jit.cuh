@@ -553,8 +553,7 @@ inline ncclResult_t launch_combine_push(
     bool nucs,
     ::nccl_ep::CombinePushStore store,
     bool force_ring,
-    ::nccl_ep::CombinePushLaunch* launch_record,
-    bool release_before_wait) {
+    ::nccl_ep::CombinePushLaunch* launch_record) {
     static const int variant_identity = 0;
     assert((row_bytes % 16) == 0);
     const int hidden_int4 = row_bytes / 16;
@@ -569,8 +568,6 @@ inline ncclResult_t launch_combine_push(
     // MXFP8 sizes the per-warp smem row by the in-place quantize buffer.
     const int row_int4 = mxfp8 ? ::ht_ep::combine_push_mxfp8_fused_int4(hidden_int4) : hidden_int4;
     const bool signaled = param.ready != nullptr;
-    assert(!release_before_wait || (signaled && param.chunk_begin > 0 && !backward &&
-                                    store == ::nccl_ep::CombinePushStore::kDirect));
     // Size the block so the per-warp smem row buffer fits the device opt-in cap, before building
     // the source so __launch_bounds__ matches the actual block (right register budget per block
     // size, not a fixed max that would spill small blocks).
@@ -654,7 +651,6 @@ inline ncclResult_t launch_combine_push(
         if (ring > 0) {
             name << "_r" << ring;
         }
-        if (release_before_wait) name << "_early_release";
         return name.str();
     }();
     const std::string source = [&] {
@@ -669,12 +665,9 @@ inline ncclResult_t launch_combine_push(
                 << backward_literal << ">(p);\n}\n";
             return src.str();
         }
-        // Later chunks always wait before accessing reusable state or data. The opt-in variant
-        // releases independent successors before that wait; the default keeps its original order.
+        // A signaled or PDL push lets the next launch in at entry; a push of later chunks first waits for the
+        // push before it.
         src << "  extern __shared__ uint8_t smem_bytes[];\n";
-        if (release_before_wait) {
-            src << "  ::nccl_ep::launch_dependents();\n";
-        }
         if (chunk_range) {
             src << "  if (p.chunk_begin > 0) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
         }
@@ -682,7 +675,7 @@ inline ncclResult_t launch_combine_push(
             src << "  const int32_t row_flag = ::ht_ep::combine_push_count_call(p.push_call);\n";
         }
         if (signaled) {
-            if (!release_before_wait) src << "  ::nccl_ep::launch_dependents();\n";
+            src << "  ::nccl_ep::launch_dependents();\n";
         } else {
             src << "  if (p.use_pdl) {\n    ::nccl_ep::launch_dependents();\n  }\n";
         }

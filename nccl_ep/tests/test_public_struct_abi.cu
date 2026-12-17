@@ -190,12 +190,11 @@ void ncclEpCombineConfig_backwards_compat_test() {
     static_assert(
         offsetof(ncclEpCombineConfig_t, quant_recipe) == 16);
     static_assert(offsetof(ncclEpCombineConfig_t, reduce_num_sms) == 20);
-    static_assert(offsetof(ncclEpCombineConfig_t, last_chunk_push_num_sms) == 24);
-    static_assert(offsetof(ncclEpCombineConfig_t, last_chunk_reduce_num_sms) == 28);
-    static_assert(offsetof(ncclEpCombineConfig_t, backward_reduce_num_sms) == 32);
-    static_assert(offsetof(ncclEpCombineConfig_t, backward_reduce_launch_dependents) == 36);
-    static_assert(offsetof(ncclEpCombineConfig_t, last_chunk_launch_dependents_before_wait) == 40);
-    static_assert(sizeof(ncclEpCombineConfig_t) == 44);
+    static_assert(offsetof(ncclEpCombineConfig_t, backward_reduce_num_sms) == 24);
+    static_assert(offsetof(ncclEpCombineConfig_t, backward_reduce_launch_dependents) == 28);
+    static_assert(offsetof(ncclEpCombineConfig_t, before_reduce_context) == 32);
+    static_assert(offsetof(ncclEpCombineConfig_t, enqueue_before_reduce) == 40);
+    static_assert(sizeof(ncclEpCombineConfig_t) == 48);
 }
 
 void ncclEpCompleteConfig_backwards_compat_test() {
@@ -1062,10 +1061,9 @@ TEST(PublicStructAbiTest, CombineBudgetCapabilityAndDefaults) {
     EXPECT_EQ(ncclEpGetCombineConfigSize(nullptr), ncclInvalidArgument);
     const ncclEpCombineConfig_t decoded = NCCL_EP_COMBINE_CONFIG_INIT;
     EXPECT_EQ(decoded.reduce_num_sms, 0u);
-    EXPECT_EQ(decoded.last_chunk_push_num_sms, 0u);
-    EXPECT_EQ(decoded.last_chunk_reduce_num_sms, 0u);
+    EXPECT_EQ(decoded.enqueue_before_reduce, nullptr);
+    EXPECT_EQ(decoded.before_reduce_context, nullptr);
     EXPECT_EQ(decoded.backward_reduce_num_sms, 0u);
     EXPECT_EQ(decoded.backward_reduce_launch_dependents, 0u);
-    EXPECT_EQ(decoded.last_chunk_launch_dependents_before_wait, 0u);
     EXPECT_EQ(ncclEpValidateCombineConfig(nullptr, nullptr, nullptr), ncclInvalidArgument);
 }

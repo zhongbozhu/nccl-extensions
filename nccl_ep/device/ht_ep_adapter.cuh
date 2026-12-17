@@ -666,9 +666,7 @@ ncclResult_t launch_combine_push(
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
     uint64_t* push_call,
     // Enables PDL for an unsignaled push (combine_push_param_t::use_pdl); a signaled push enables it independently.
-    bool use_pdl,
-    // Later signaled split only: trigger before its unchanged entry dependency wait.
-    bool release_before_wait);
+    bool use_pdl);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,
