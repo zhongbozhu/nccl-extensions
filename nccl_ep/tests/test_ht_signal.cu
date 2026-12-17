@@ -1922,6 +1922,34 @@ TEST_F(SignalBeforeReduceTest, JoinsDelayedProducerAndEnqueuedWork) {
     expect_default_insert_default();
 }
 
+TEST_F(SignalBeforeReduceTest, CapturesOnceAndReplaysWithoutHostEnqueue) {
+    ASSERT_NO_FATAL_FAILURE(prepare_reference());
+    const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
+    work_.done = mem_.alloc<int32_t>(1, 0);
+    ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+    cfg.before_reduce_context = &work_;
+    cfg.enqueue_before_reduce = BeforeReduceWork::enqueue;
+    // Warm up JIT outside capture. Each replay must observe a fresh completion marker.
+    ASSERT_NO_FATAL_FAILURE(expect_replay(sig, cfg, "warmup"));
+    cudaGraphExec_t graph = capture_graph([&] {
+        CUDA_ASSERT(cudaMemsetAsync(work_.done, 0, sizeof(int32_t), g_stream));
+        NCCL_ASSERT(queue_combine(&sig, false, cfg, false));
+        CUDA_ASSERT(launch_programmatic(afterCombineKernel, dim3(1),
+                                        static_cast<const int32_t*>(work_.done), finished_ + 1));
+    });
+    EXPECT_EQ(work_.calls, 2);
+    for (int i = 0; i < 2; ++i) {
+        CUDA_ASSERT(cudaGraphLaunch(graph, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        EXPECT_EQ(work_.calls, 2);
+        EXPECT_EQ(to_host(finished_ + 1, 1)[0], 1);
+        expect_same_bytes(bytes(x_, SIZE_MAX),
+                          std::vector<uint8_t>(reference_.begin(), reference_.begin() + tensor_bytes(x_)),
+                          c_.hidden * sizeof(nv_bfloat16), "graph replay");
+    }
+    CUDA_ASSERT(cudaGraphExecDestroy(graph));
+}
+
 TEST_F(SignalBeforeReduceTest, UnsupportedControlsFailBeforeLaunch) {
     ASSERT_NO_FATAL_FAILURE(prepare_reference());
     const auto sig = make_signal(nccl_ep::ceil_div(c_.hidden, kPushTileElems), kPushTileElems);
